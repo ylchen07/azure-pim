@@ -1,0 +1,1565 @@
+// azure_pim.ichor — Native Azure Resource PIM CLI in 100% Pure Ichor (0% az-pim-cli)
+//
+// Talks directly to the Azure ARM Privileged Identity Management REST API using
+// Ichor's built-in `std.http` + `std.tls`, reusing your `az login` bearer token.
+// Zero `az-pim-cli`, zero `jq`, zero `curl`, zero `awk`/`sed`.
+//
+// Build & Test:
+//   ./bin/ichor check azure_pim.ichor
+//   ./bin/ichor test azure_pim.ichor
+//   PATH=/nonexistent ./bin/ichor build azure_pim.ichor -o bin/azure-pim
+
+use std.http
+use std.net
+use std.os
+use std.fs
+use std.sqlite
+use std.sys
+use std.str
+use std.bytes
+use std.crypto
+use std.enc
+
+const DEFAULT_TTL_SEC: i64 = 1800      // 30m cache TTL
+const DEFAULT_DURATION_MIN: i64 = 480  // 8h default activation duration
+
+// ===========================================================================
+// 1. String, Path, Shell, UUIDv4, Base64URL & JSON Utilities
+// ===========================================================================
+
+fn stderr_ln(msg: str) with sys.Exec {
+    let _ = os.write_fd_str(2, str.concat(msg, "\n"))
+}
+
+fn to_lower_ascii(s: str) -> str {
+    let n = str.len(s)
+    var sb = StringBuilder.with_capacity(n + 2)
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if b >= 65 && b <= 90 { sb.push_byte(b + 32) } else { sb.push_byte(b) }
+        i += 1
+    }
+    sb.finish()
+}
+
+fn trim_ws(s: str) -> str {
+    var st: i64 = 0
+    var en = str.len(s)
+    while st < en {
+        let c = str.byte_at(s, st) & 255
+        if c == 32 || c == 9 || c == 13 || c == 10 { st += 1 } else { break }
+    }
+    while en > st {
+        let c = str.byte_at(s, en - 1) & 255
+        if c == 32 || c == 9 || c == 13 || c == 10 { en -= 1 } else { break }
+    }
+    str.slice(s, st, en)
+}
+
+fn strip_quotes(s: str) -> str {
+    let t = trim_ws(s)
+    let n = str.len(t)
+    if n >= 2 {
+        let first = str.byte_at(t, 0) & 255
+        let last = str.byte_at(t, n - 1) & 255
+        if (first == 34 && last == 34) || (first == 39 && last == 39) {
+            return str.slice(t, 1, n - 1)
+        }
+    }
+    t
+}
+
+fn strip_toml_comment(s: str) -> str {
+    let n = str.len(s)
+    var in_sq: i64 = 0
+    var in_dq: i64 = 0
+    var escaped: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if escaped == 1 {
+            escaped = 0
+        } else if b == 92 && in_dq == 1 {
+            escaped = 1
+        } else if b == 39 && in_dq == 0 {
+            in_sq = if in_sq == 1 { 0 } else { 1 }
+        } else if b == 34 && in_sq == 0 {
+            in_dq = if in_dq == 1 { 0 } else { 1 }
+        } else if b == 35 && in_sq == 0 && in_dq == 0 {
+            return str.slice(s, 0, i)
+        }
+        i += 1
+    }
+    s
+}
+
+fn starts_with(s: str, prefix: str) -> i64 {
+    let sn = str.len(s)
+    let pn = str.len(prefix)
+    if pn > sn { return 0 }
+    if str.eq(str.slice(s, 0, pn), prefix) == 1 { 1 } else { 0 }
+}
+
+fn contains_ci(hay: str, needle: str) -> i64 {
+    let lh = to_lower_ascii(hay)
+    let ln = to_lower_ascii(needle)
+    if str.len(ln) == 0 { return 1 }
+    str.contains(lh, ln)
+}
+
+fn parse_nonneg_i64(s: str) -> i64 {
+    let t = trim_ws(s)
+    let n = str.len(t)
+    if n <= 0 { return -1 }
+    var acc: i64 = 0
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(t, i) & 255
+        if b < 48 || b > 57 { return -1 }
+        acc = acc * 10 + (b - 48)
+        i += 1
+    }
+    acc
+}
+
+fn parse_duration_sec(s: str) -> i64 {
+    let t = to_lower_ascii(strip_quotes(s))
+    let n = str.len(t)
+    if n <= 0 { return DEFAULT_TTL_SEC }
+    let last = str.byte_at(t, n - 1) & 255
+    var mult: i64 = 1
+    var num_str = t
+    if last == 115 { mult = 1; num_str = str.slice(t, 0, n - 1) }
+    else if last == 109 { mult = 60; num_str = str.slice(t, 0, n - 1) }
+    else if last == 104 { mult = 3600; num_str = str.slice(t, 0, n - 1) }
+    else if last == 100 { mult = 86400; num_str = str.slice(t, 0, n - 1) }
+    let v = parse_nonneg_i64(num_str)
+    if v <= 0 { return DEFAULT_TTL_SEC }
+    v * mult
+}
+
+/// Parse activation duration in minutes: accepts "120", "120m", "2h", "PT2H", "PT120M".
+fn parse_duration_min(s: str) -> i64 {
+    let t = to_lower_ascii(strip_quotes(s))
+    let n = str.len(t)
+    if n <= 0 { return -1 }
+    var body = t
+    if starts_with(body, "pt") == 1 {
+        body = str.slice(body, 2, str.len(body))
+    }
+    let bn = str.len(body)
+    if bn <= 0 { return -1 }
+    let last = str.byte_at(body, bn - 1) & 255
+    if last == 104 { // 'h'
+        let v = parse_nonneg_i64(str.slice(body, 0, bn - 1))
+        if v <= 0 { return -1 }
+        return v * 60
+    }
+    if last == 109 { // 'm'
+        let v = parse_nonneg_i64(str.slice(body, 0, bn - 1))
+        if v <= 0 { return -1 }
+        return v
+    }
+    let v = parse_nonneg_i64(body)
+    if v <= 0 { return -1 }
+    v
+}
+
+fn expand_tilde(path: str, home: str) -> str {
+    if str.len(path) == 0 { return path }
+    if str.eq(path, "~") == 1 { return home }
+    if starts_with(path, "~/") == 1 {
+        return str.concat(home, str.slice(path, 1, str.len(path)))
+    }
+    path
+}
+
+fn hex_digit(v: i64) -> i64 {
+    let d = v & 15
+    if d < 10 { 48 + d } else { 87 + d }
+}
+
+fn line_end(s: str, start: i64) -> i64 {
+    let n = str.len(s)
+    var i = start
+    while i < n && (str.byte_at(s, i) & 255) != 10 { i += 1 }
+    i
+}
+
+fn find_byte(s: str, start: i64, target: i64) -> i64 {
+    let n = str.len(s)
+    var i = start
+    while i < n {
+        if (str.byte_at(s, i) & 255) == target { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn bytes_to_str(b: Bytes) -> str {
+    let n = b.len()
+    var sb = StringBuilder.with_capacity(n + 2)
+    var i: i64 = 0
+    while i < n {
+        sb.push_byte(b[i] & 255)
+        i += 1
+    }
+    sb.finish()
+}
+
+fn ensure_dir_chain(dir: str) with fs.Read, fs.Write {
+    if os.stat_kind(dir) == 2 { return }
+    let n = str.len(dir)
+    var i: i64 = 1
+    while i < n {
+        if (str.byte_at(dir, i) & 255) == 47 {
+            let sub = str.slice(dir, 0, i)
+            if os.stat_kind(sub) != 2 {
+                let _ = os.mkdir(sub, 448) // 0700
+            }
+        }
+        i += 1
+    }
+    if os.stat_kind(dir) != 2 {
+        let _ = os.mkdir(dir, 448)
+    }
+}
+
+/// Generate a RFC 4122 UUID v4 using CSPRNG (`crypto.random_bytes`).
+fn generate_uuid_v4() -> str {
+    let raw = crypto.random_bytes(16)
+    var sb = StringBuilder.with_capacity(40)
+    var i: i64 = 0
+    while i < 16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 {
+            sb.push_byte(45) // '-'
+        }
+        var b = raw[i] & 255
+        if i == 6 { b = (b & 15) | 64 }       // version 4
+        if i == 8 { b = (b & 63) | 128 }      // variant RFC 4122
+        sb.push_byte(hex_digit(b >> 4))
+        sb.push_byte(hex_digit(b & 15))
+        i += 1
+    }
+    sb.finish()
+}
+
+fn push_json_str(sb: StringBuilder, s: str) {
+    sb.push_byte(34)
+    let n = str.len(s)
+    var i: i64 = 0
+    while i < n {
+        let b = str.byte_at(s, i) & 255
+        if b == 34 { sb.push_str("\\\"") }
+        else if b == 92 { sb.push_str("\\\\") }
+        else if b == 10 { sb.push_str("\\n") }
+        else if b == 13 { sb.push_str("\\r") }
+        else if b == 9 { sb.push_str("\\t") }
+        else if b < 32 {
+            sb.push_str("\\u00")
+            sb.push_byte(hex_digit(b >> 4))
+            sb.push_byte(hex_digit(b & 15))
+        } else {
+            sb.push_byte(b)
+        }
+        i += 1
+    }
+    sb.push_byte(34)
+}
+
+/// Extract last non-empty segment of an ARM resource ID as a fallback display name.
+fn scope_fallback_name(scope: str) -> str {
+    var en = str.len(scope)
+    while en > 0 && (str.byte_at(scope, en - 1) & 255) == 47 { en -= 1 }
+    if en <= 0 { return scope }
+    var i = en - 1
+    while i >= 0 && (str.byte_at(scope, i) & 255) != 47 { i -= 1 }
+    str.slice(scope, i + 1, en)
+}
+
+// ===========================================================================
+// 2. Lightweight Nested JSON Parser (for Azure ARM REST Responses & JWT)
+// ===========================================================================
+
+fn json_skip_ws(s: str, pos: i64, end: i64) -> i64 {
+    var i = pos
+    while i < end {
+        let b = str.byte_at(s, i) & 255
+        if b == 32 || b == 9 || b == 10 || b == 13 { i += 1 } else { break }
+    }
+    i
+}
+
+fn json_skip_str(s: str, pos: i64, end: i64) -> i64 {
+    if pos >= end || (str.byte_at(s, pos) & 255) != 34 { return pos }
+    var i = pos + 1
+    while i < end {
+        let b = str.byte_at(s, i) & 255
+        if b == 92 {
+            i += 2
+        } else if b == 34 {
+            return i + 1
+        } else {
+            i += 1
+        }
+    }
+    end
+}
+
+fn json_skip_value(s: str, pos: i64, end: i64) -> i64 {
+    var i = json_skip_ws(s, pos, end)
+    if i >= end { return end }
+    let b = str.byte_at(s, i) & 255
+    if b == 34 { return json_skip_str(s, i, end) }
+    if b == 123 || b == 91 { // '{' or '['
+        var depth: i64 = 0
+        while i < end {
+            let c = str.byte_at(s, i) & 255
+            if c == 34 {
+                i = json_skip_str(s, i, end)
+            } else if c == 123 || c == 91 {
+                depth += 1
+                i += 1
+            } else if c == 125 || c == 93 {
+                depth -= 1
+                i += 1
+                if depth <= 0 { return i }
+            } else {
+                i += 1
+            }
+        }
+        return end
+    }
+    while i < end {
+        let c = str.byte_at(s, i) & 255
+        if c == 44 || c == 125 || c == 93 || c == 32 || c == 9 || c == 10 || c == 13 {
+            break
+        }
+        i += 1
+    }
+    i
+}
+
+fn json_decode_str_at(s: str, pos: i64, end: i64) -> str {
+    var i = json_skip_ws(s, pos, end)
+    if i >= end || (str.byte_at(s, i) & 255) != 34 { return "" }
+    i += 1
+    var sb = StringBuilder.with_capacity(64)
+    while i < end {
+        let b = str.byte_at(s, i) & 255
+        if b == 34 { break }
+        if b == 92 && i + 1 < end {
+            let nx = str.byte_at(s, i + 1) & 255
+            if nx == 34 { sb.push_byte(34); i += 2 }
+            else if nx == 92 { sb.push_byte(92); i += 2 }
+            else if nx == 47 { sb.push_byte(47); i += 2 }
+            else if nx == 110 { sb.push_byte(10); i += 2 }
+            else if nx == 114 { sb.push_byte(13); i += 2 }
+            else if nx == 116 { sb.push_byte(9); i += 2 }
+            else if nx == 98 { sb.push_byte(8); i += 2 }
+            else if nx == 102 { sb.push_byte(12); i += 2 }
+            else if nx == 117 && i + 5 < end {
+                // \uXXXX -> ASCII if < 128, else '?'
+                var code: i64 = 0
+                var k: i64 = 0
+                while k < 4 {
+                    let h = str.byte_at(s, i + 2 + k) & 255
+                    var d: i64 = 0
+                    if h >= 48 && h <= 57 { d = h - 48 }
+                    else if h >= 97 && h <= 102 { d = h - 87 }
+                    else if h >= 65 && h <= 70 { d = h - 55 }
+                    code = (code << 4) | d
+                    k += 1
+                }
+                if code >= 32 && code < 127 { sb.push_byte(code) } else { sb.push_byte(63) }
+                i += 6
+            } else {
+                sb.push_byte(nx)
+                i += 2
+            }
+        } else {
+            sb.push_byte(b)
+            i += 1
+        }
+    }
+    sb.finish()
+}
+
+/// Find the start position of `want_key`'s value inside the JSON object at [obj_start, obj_end).
+fn json_find_key(s: str, obj_start: i64, obj_end: i64, want_key: str) -> i64 {
+    var i = json_skip_ws(s, obj_start, obj_end)
+    if i >= obj_end || (str.byte_at(s, i) & 255) != 123 { return -1 }
+    i += 1
+    while i < obj_end {
+        i = json_skip_ws(s, i, obj_end)
+        if i >= obj_end || (str.byte_at(s, i) & 255) == 125 { return -1 }
+        if (str.byte_at(s, i) & 255) == 44 { i += 1; continue }
+        if (str.byte_at(s, i) & 255) != 34 { return -1 }
+        let k = json_decode_str_at(s, i, obj_end)
+        i = json_skip_str(s, i, obj_end)
+        i = json_skip_ws(s, i, obj_end)
+        if i >= obj_end || (str.byte_at(s, i) & 255) != 58 { return -1 }
+        i = json_skip_ws(s, i + 1, obj_end)
+        if str.eq(k, want_key) == 1 { return i }
+        i = json_skip_value(s, i, obj_end)
+    }
+    return -1
+}
+
+fn json_get_str(s: str, obj_start: i64, obj_end: i64, key: str) -> str {
+    let vp = json_find_key(s, obj_start, obj_end, key)
+    if vp < 0 { return "" }
+    json_decode_str_at(s, vp, obj_end)
+}
+
+/// Decode the `oid` (Object ID) claim from an Azure JWT bearer token (middle base64url segment).
+fn extract_oid_from_jwt(token: str) -> str {
+    let d1 = find_byte(token, 0, 46)
+    if d1 < 0 { return "" }
+    let d2 = find_byte(token, d1 + 1, 46)
+    if d2 <= d1 + 1 { return "" }
+    let seg = str.slice(token, d1 + 1, d2)
+    let sn = str.len(seg)
+    var sb = StringBuilder.with_capacity(sn + 4)
+    var i: i64 = 0
+    while i < sn {
+        let b = str.byte_at(seg, i) & 255
+        if b == 45 { sb.push_byte(43) }      // '-' -> '+'
+        else if b == 95 { sb.push_byte(47) } // '_' -> '/'
+        else { sb.push_byte(b) }
+        i += 1
+    }
+    let rem = sn % 4
+    if rem == 2 { sb.push_str("==") }
+    else if rem == 3 { sb.push_str("=") }
+    let payload_bytes = enc.base64_decode(sb.finish())
+    if payload_bytes.len() <= 0 { return "" }
+    let payload = bytes_to_str(payload_bytes)
+    json_get_str(payload, 0, str.len(payload), "oid")
+}
+
+// ===========================================================================
+// 3. TOML Configuration (~/.config/azure-pim/config.toml)
+// ===========================================================================
+
+struct PimConfig {
+    refresh_ttl_sec: i64,
+    default_duration_min: i64,
+    justification: str,
+    cache_dir: str,
+    role_names: StrVec,
+    role_mins: Vec[i64]
+}
+
+fn default_config() -> PimConfig {
+    var rnames = StrVec.with_capacity(4)
+    var rmins: Vec[i64] = Vec.with_capacity(4)
+    // Match Azure PIM's typical Owner 2h cap by default (overridable in config.toml)
+    rnames.push("Owner")
+    rmins.push(120)
+    PimConfig {
+        refresh_ttl_sec: DEFAULT_TTL_SEC,
+        default_duration_min: DEFAULT_DURATION_MIN,
+        justification: "Operational tasks via azure-pim",
+        cache_dir: "",
+        role_names: rnames,
+        role_mins: rmins
+    }
+}
+
+fn parse_toml_config(toml_text: str, home: str) -> PimConfig {
+    var cfg = default_config()
+    let n = str.len(toml_text)
+    var section: i64 = 0 // 0 = global/[defaults], 1 = [role_durations], 2 = other
+    var cleared_default_roles: i64 = 0
+
+    var pos: i64 = 0
+    while pos < n {
+        let eol = line_end(toml_text, pos)
+        let raw_line = strip_toml_comment(str.slice(toml_text, pos, eol))
+        pos = eol + 1
+        let trimmed = trim_ws(raw_line)
+        let tlen = str.len(trimmed)
+        if tlen == 0 { continue }
+
+        if tlen >= 2 && (str.byte_at(trimmed, 0) & 255) == 91 && (str.byte_at(trimmed, tlen - 1) & 255) == 93 {
+            let tbl = to_lower_ascii(trim_ws(str.slice(trimmed, 1, tlen - 1)))
+            if str.eq(tbl, "defaults") == 1 || str.eq(tbl, "settings") == 1 {
+                section = 0
+            } else if str.eq(tbl, "role_durations") == 1 || str.eq(tbl, "durations") == 1 {
+                section = 1
+                if cleared_default_roles == 0 {
+                    cfg.role_names.clear()
+                    cfg.role_mins.clear()
+                    cleared_default_roles = 1
+                }
+            } else {
+                section = 2
+            }
+            continue
+        }
+
+        let eq = find_byte(trimmed, 0, 61)
+        if eq <= 0 { continue }
+        let raw_key = strip_quotes(str.slice(trimmed, 0, eq))
+        let key = to_lower_ascii(raw_key)
+        let val = strip_quotes(str.slice(trimmed, eq + 1, tlen))
+
+        if section == 0 {
+            if str.eq(key, "refresh_after") == 1 || str.eq(key, "ttl") == 1 {
+                cfg.refresh_ttl_sec = parse_duration_sec(val)
+            } else if str.eq(key, "default_duration") == 1 || str.eq(key, "duration") == 1 {
+                let m = parse_duration_min(val)
+                if m > 0 { cfg.default_duration_min = m }
+            } else if str.eq(key, "justification") == 1 || str.eq(key, "reason") == 1 {
+                if str.len(val) > 0 { cfg.justification = val }
+            } else if str.eq(key, "cache_dir") == 1 {
+                cfg.cache_dir = expand_tilde(val, home)
+            }
+        } else if section == 1 {
+            let m = parse_duration_min(val)
+            if str.len(raw_key) > 0 && m > 0 {
+                cfg.role_names.push(raw_key)
+                cfg.role_mins.push(m)
+            }
+        }
+    }
+    cfg
+}
+
+fn duration_for_role(cfg: PimConfig, role_name: str, cli_override: i64) -> i64 {
+    if cli_override > 0 { return cli_override }
+    let want = to_lower_ascii(role_name)
+    var i: i64 = 0
+    while i < cfg.role_names.len() {
+        if str.eq(to_lower_ascii(cfg.role_names.get(i)), want) == 1 {
+            return cfg.role_mins[i]
+        }
+        i += 1
+    }
+    cfg.default_duration_min
+}
+
+// ===========================================================================
+// 4. Data Model & SQLite Cache (~/.cache/azure-pim/cache.db)
+// ===========================================================================
+
+struct EligibleList {
+    keys: StrVec,       // "<resource_name> [<role_name>]" or disambiguated
+    names: StrVec,      // resource displayName
+    roles: StrVec,      // roleDefinition displayName
+    scope_types: StrVec,// subscription / resourcegroup / etc.
+    scopes: StrVec,     // full ARM scope path
+    role_ids: StrVec,   // full ARM roleDefinitionId
+    principals: StrVec, // principalId
+    ends: StrVec        // endDateTime
+}
+
+fn new_eligible_list() -> EligibleList {
+    EligibleList {
+        keys: StrVec.with_capacity(32),
+        names: StrVec.with_capacity(32),
+        roles: StrVec.with_capacity(32),
+        scope_types: StrVec.with_capacity(32),
+        scopes: StrVec.with_capacity(32),
+        role_ids: StrVec.with_capacity(32),
+        principals: StrVec.with_capacity(32),
+        ends: StrVec.with_capacity(32)
+    }
+}
+
+fn init_cache_db(db: SqliteDb) -> i64 with fs.Read, fs.Write {
+    let _ = db.busy_timeout(3000)
+    let _ = db.enable_wal()
+    let r1 = db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);")
+    if r1 != 0 { return r1 }
+    db.exec("CREATE TABLE IF NOT EXISTS eligible (id INTEGER PRIMARY KEY AUTOINCREMENT, resource_name TEXT NOT NULL, role_name TEXT NOT NULL, scope_type TEXT NOT NULL DEFAULT '', scope TEXT NOT NULL, role_def_id TEXT NOT NULL, principal_id TEXT NOT NULL DEFAULT '', end_time TEXT NOT NULL DEFAULT '', UNIQUE(scope, role_def_id));")
+}
+
+fn get_cache_updated_at(db: SqliteDb) -> i64 with fs.Read, fs.Write {
+    let st = db.prepare("SELECT v FROM meta WHERE k = 'updated_at';")
+    if st.is_valid() == 0 { return 0 }
+    var ts: i64 = 0
+    if st.step() == 100 {
+        let v = parse_nonneg_i64(st.col_str(0))
+        if v > 0 { ts = v }
+    }
+    let _ = st.finalize()
+    ts
+}
+
+fn set_cache_updated_at(db: SqliteDb, now_sec: i64) with fs.Read, fs.Write {
+    let st = db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES ('updated_at', ?1);")
+    if st.is_valid() == 1 {
+        let _ = st.bind_str(1, str.from_i64(now_sec))
+        let _ = st.step()
+        let _ = st.finalize()
+    }
+}
+
+fn replace_cached_eligible(db: SqliteDb, list: EligibleList, now_sec: i64) with fs.Read, fs.Write {
+    let _ = db.begin()
+    let _ = db.exec("DELETE FROM eligible;")
+    var i: i64 = 0
+    while i < list.scopes.len() {
+        let st = db.prepare("INSERT OR REPLACE INTO eligible (resource_name, role_name, scope_type, scope, role_def_id, principal_id, end_time) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);")
+        if st.is_valid() == 1 {
+            let _ = st.bind_str(1, list.names.get(i))
+            let _ = st.bind_str(2, list.roles.get(i))
+            let _ = st.bind_str(3, list.scope_types.get(i))
+            let _ = st.bind_str(4, list.scopes.get(i))
+            let _ = st.bind_str(5, list.role_ids.get(i))
+            let _ = st.bind_str(6, list.principals.get(i))
+            let _ = st.bind_str(7, list.ends.get(i))
+            let _ = st.step()
+            let _ = st.finalize()
+        }
+        i += 1
+    }
+    set_cache_updated_at(db, now_sec)
+    let _ = db.commit()
+}
+
+fn load_cached_eligible(db: SqliteDb) -> EligibleList with fs.Read, fs.Write {
+    let out = new_eligible_list()
+    let st = db.prepare("SELECT resource_name, role_name, scope_type, scope, role_def_id, principal_id, end_time FROM eligible ORDER BY resource_name ASC, role_name ASC, scope ASC;")
+    if st.is_valid() == 0 { return out }
+    while st.step() == 100 {
+        let rname = st.col_str(0)
+        let role = st.col_str(1)
+        let stype = st.col_str(2)
+        let scope = st.col_str(3)
+        let rid = st.col_str(4)
+        let pid = st.col_str(5)
+        let endt = st.col_str(6)
+        out.keys.push(str.concat(rname, str.concat(" [", str.concat(role, "]"))))
+        out.names.push(rname)
+        out.roles.push(role)
+        out.scope_types.push(stype)
+        out.scopes.push(scope)
+        out.role_ids.push(rid)
+        out.principals.push(pid)
+        out.ends.push(endt)
+    }
+    let _ = st.finalize()
+    out
+}
+
+// ===========================================================================
+// 5. Azure ARM Auth & PIM REST API Client (`std.http` + `std.tls`)
+// ===========================================================================
+
+fn get_arm_endpoint() -> str with fs.Read {
+    let env_ep = trim_ws(os.getenv("AZURE_PIM_ENDPOINT"))
+    if str.len(env_ep) > 0 {
+        var en = str.len(env_ep)
+        while en > 0 && (str.byte_at(env_ep, en - 1) & 255) == 47 { en -= 1 }
+        return str.slice(env_ep, 0, en)
+    }
+    "https://management.azure.com"
+}
+
+fn get_access_token() -> str with fs.Read, sys.Exec {
+    let env_tok = trim_ws(os.getenv("AZURE_PIM_TOKEN"))
+    if str.len(env_tok) > 0 { return env_tok }
+    let res = os.exec_capture("az account get-access-token --resource https://management.azure.com --query accessToken -o tsv", "")
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 {
+        stderr_ln("azure-pim: not logged in to Azure CLI — run 'az login' first")
+        return ""
+    }
+    trim_ws(res.get(1))
+}
+
+fn resolve_principal_id(token: str, item_principal: str) -> str with fs.Read, sys.Exec {
+    if str.len(item_principal) > 0 { return item_principal }
+    let env_pid = trim_ws(os.getenv("AZURE_PIM_PRINCIPAL_ID"))
+    if str.len(env_pid) > 0 { return env_pid }
+    let jwt_oid = extract_oid_from_jwt(token)
+    if str.len(jwt_oid) > 0 { return jwt_oid }
+    let res = os.exec_capture("az ad signed-in-user show --query id -o tsv", "")
+    if res.len() >= 2 && str.eq(res.get(0), "0") == 1 {
+        return trim_ws(res.get(1))
+    }
+    ""
+}
+
+/// Parse an Azure ARM `value` array of roleEligibilityScheduleInstances or roleAssignmentScheduleInstances.
+/// Returns `nextLink` if present, else "".
+fn parse_arm_schedule_page(body: str, out: EligibleList, active_only: i64) -> str {
+    let blen = str.len(body)
+    let arr_start = json_find_key(body, 0, blen, "value")
+    if arr_start >= 0 && (str.byte_at(body, arr_start) & 255) == 91 {
+        let arr_end = json_skip_value(body, arr_start, blen)
+        var i = arr_start + 1
+        while i < arr_end {
+            i = json_skip_ws(body, i, arr_end)
+            if i >= arr_end || (str.byte_at(body, i) & 255) == 93 { break }
+            if (str.byte_at(body, i) & 255) == 44 { i += 1; continue }
+            let elem_end = json_skip_value(body, i, arr_end)
+            let props_s = json_find_key(body, i, elem_end, "properties")
+            if props_s >= 0 {
+                let props_e = json_skip_value(body, props_s, elem_end)
+                var keep: i64 = 1
+                if active_only == 1 {
+                    let atype = json_get_str(body, props_s, props_e, "assignmentType")
+                    if str.len(atype) > 0 && str.eq(to_lower_ascii(atype), "activated") == 0 {
+                        keep = 0
+                    }
+                }
+                if keep == 1 {
+                    let scope = json_get_str(body, props_s, props_e, "scope")
+                    let role_id = json_get_str(body, props_s, props_e, "roleDefinitionId")
+                    let pid = json_get_str(body, props_s, props_e, "principalId")
+                    let endt = json_get_str(body, props_s, props_e, "endDateTime")
+
+                    var rname = ""
+                    var stype = ""
+                    var role_name = ""
+                    let exp_s = json_find_key(body, props_s, props_e, "expandedProperties")
+                    if exp_s >= 0 {
+                        let exp_e = json_skip_value(body, exp_s, props_e)
+                        let sc_s = json_find_key(body, exp_s, exp_e, "scope")
+                        if sc_s >= 0 {
+                            let sc_e = json_skip_value(body, sc_s, exp_e)
+                            rname = json_get_str(body, sc_s, sc_e, "displayName")
+                            stype = json_get_str(body, sc_s, sc_e, "type")
+                        }
+                        let rd_s = json_find_key(body, exp_s, exp_e, "roleDefinition")
+                        if rd_s >= 0 {
+                            let rd_e = json_skip_value(body, rd_s, exp_e)
+                            role_name = json_get_str(body, rd_s, rd_e, "displayName")
+                        }
+                    }
+                    if str.len(rname) == 0 { rname = scope_fallback_name(scope) }
+                    if str.len(role_name) == 0 { role_name = scope_fallback_name(role_id) }
+
+                    if str.len(scope) > 0 && str.len(role_id) > 0 {
+                        out.keys.push(str.concat(rname, str.concat(" [", str.concat(role_name, "]"))))
+                        out.names.push(rname)
+                        out.roles.push(role_name)
+                        out.scope_types.push(stype)
+                        out.scopes.push(scope)
+                        out.role_ids.push(role_id)
+                        out.principals.push(pid)
+                        out.ends.push(endt)
+                    }
+                }
+            }
+            i = elem_end
+        }
+    }
+    json_get_str(body, 0, blen, "nextLink")
+}
+
+fn parse_arm_error(body: str, status: i64) -> str {
+    let blen = str.len(body)
+    let err_s = json_find_key(body, 0, blen, "error")
+    if err_s >= 0 {
+        let err_e = json_skip_value(body, err_s, blen)
+        let code = json_get_str(body, err_s, err_e, "code")
+        let msg = json_get_str(body, err_s, err_e, "message")
+        if str.len(code) > 0 && str.len(msg) > 0 {
+            return str.concat(code, str.concat(": ", msg))
+        }
+        if str.len(code) > 0 { return code }
+        if str.len(msg) > 0 { return msg }
+    }
+    str.concat("HTTP ", str.from_i64(status))
+}
+
+fn fetch_arm_schedules(endpoint: str, token: str, path_suffix: str, active_only: i64) -> EligibleList with net.Connect, sys.Exec {
+    let out = new_eligible_list()
+    let hdrs = str.concat("Authorization: Bearer ", str.concat(token, "\r\nAccept: application/json\r\n"))
+    var url = str.concat(endpoint, path_suffix)
+    var page: i64 = 0
+    while str.len(url) > 0 && page < 25 {
+        let resp = http.request("GET", url, hdrs, "")
+        if resp.is_ok() == 0 {
+            let reason = if resp.status_code() > 0 { parse_arm_error(resp.text(), resp.status_code()) } else { resp.error() }
+            stderr_ln(str.concat("azure-pim: ARM request failed: ", reason))
+            return out
+        }
+        url = parse_arm_schedule_page(resp.text(), out, active_only)
+        page += 1
+    }
+    out
+}
+
+fn fetch_eligible_from_arm(endpoint: str, token: str) -> EligibleList with net.Connect, sys.Exec {
+    fetch_arm_schedules(endpoint, token, "/providers/Microsoft.Authorization/roleEligibilityScheduleInstances?api-version=2020-10-01&$filter=asTarget()", 0)
+}
+
+fn fetch_active_from_arm(endpoint: str, token: str) -> EligibleList with net.Connect, sys.Exec {
+    fetch_arm_schedules(endpoint, token, "/providers/Microsoft.Authorization/roleAssignmentScheduleInstances?api-version=2020-10-01&$filter=asTarget()", 1)
+}
+
+fn build_request_body(principal_id: str, role_def_id: str, req_type: str, justification: str, duration_min: i64) -> str {
+    var sb = StringBuilder.with_capacity(512)
+    sb.push_str("{\"properties\":{\"principalId\":")
+    push_json_str(sb, principal_id)
+    sb.push_str(",\"roleDefinitionId\":")
+    push_json_str(sb, role_def_id)
+    sb.push_str(",\"requestType\":")
+    push_json_str(sb, req_type)
+    if str.eq(req_type, "SelfActivate") == 1 {
+        sb.push_str(",\"justification\":")
+        push_json_str(sb, justification)
+        sb.push_str(",\"scheduleInfo\":{\"expiration\":{\"type\":\"AfterDuration\",\"duration\":\"PT")
+        sb.push_i64(duration_min)
+        sb.push_str("M\"}}")
+    }
+    sb.push_str("}}")
+    sb.finish()
+}
+
+fn submit_pim_request(
+    endpoint: str,
+    token: str,
+    scope: str,
+    principal_id: str,
+    role_def_id: str,
+    req_type: str,
+    justification: str,
+    duration_min: i64,
+    dry_run: i64
+) -> i64 with net.Connect, sys.Exec {
+    let req_id = generate_uuid_v4()
+    let norm_scope = if starts_with(scope, "/") == 1 { scope } else { str.concat("/", scope) }
+    let url = str.concat(endpoint, str.concat(norm_scope, str.concat("/providers/Microsoft.Authorization/roleAssignmentScheduleRequests/", str.concat(req_id, "?api-version=2020-10-01"))))
+    let body = build_request_body(principal_id, role_def_id, req_type, justification, duration_min)
+
+    if dry_run == 1 {
+        println(str.concat("DRY-RUN PUT ", url))
+        println(body)
+        return 0
+    }
+
+    let hdrs = str.concat("Authorization: Bearer ", str.concat(token, "\r\nContent-Type: application/json\r\nAccept: application/json\r\n"))
+    let resp = http.request("PUT", url, hdrs, body)
+    if resp.is_ok() == 1 {
+        return 0
+    }
+    let reason = if resp.status_code() > 0 { parse_arm_error(resp.text(), resp.status_code()) } else { resp.error() }
+    stderr_ln(str.concat("azure-pim: ", reason))
+    return 1
+}
+
+// ===========================================================================
+// 6. Matching & Interactive fzf Multi-Select
+// ===========================================================================
+
+fn match_eligible(list: EligibleList, terms: StrVec, role_filter: str) -> Vec[i64] {
+    var out: Vec[i64] = Vec.with_capacity(8)
+    let n = list.scopes.len()
+    let tn = terms.len()
+    let has_role = if str.len(role_filter) > 0 { 1 } else { 0 }
+
+    // 1. Exact resource_name match (+ optional role filter) when single term given
+    if tn == 1 {
+        let want = terms.get(0)
+        var i: i64 = 0
+        while i < n {
+            let role_ok = if has_role == 0 || str.eq(to_lower_ascii(list.roles.get(i)), to_lower_ascii(role_filter)) == 1 { 1 } else { 0 }
+            if role_ok == 1 && (str.eq(list.names.get(i), want) == 1 || str.eq(list.keys.get(i), want) == 1) {
+                out.push(i)
+            }
+            i += 1
+        }
+        if out.len() > 0 { return out }
+    }
+
+    // 2. Multi-term case-insensitive substring match against "<resource> <role> <scope>"
+    var i: i64 = 0
+    while i < n {
+        let role_ok = if has_role == 0 || contains_ci(list.roles.get(i), role_filter) == 1 { 1 } else { 0 }
+        if role_ok == 1 {
+            let hay = str.concat(list.names.get(i), str.concat(" ", str.concat(list.roles.get(i), str.concat(" ", list.scopes.get(i)))))
+            var ok: i64 = 1
+            var j: i64 = 0
+            while j < tn {
+                if contains_ci(hay, terms.get(j)) == 0 {
+                    ok = 0
+                    break
+                }
+                j += 1
+            }
+            if ok == 1 { out.push(i) }
+        }
+        i += 1
+    }
+    out
+}
+
+fn interactive_multi_select(list: EligibleList, cfg: PimConfig, cli_dur: i64) -> Vec[i64] with sys.Exec {
+    var picked: Vec[i64] = Vec.with_capacity(8)
+    var sb = StringBuilder.with_capacity(list.scopes.len() * 96)
+    var i: i64 = 0
+    while i < list.scopes.len() {
+        let dur = duration_for_role(cfg, list.roles.get(i), cli_dur)
+        sb.push_i64(i)
+        sb.push_byte(9) // tab delimiter (hidden via --with-nth=2..)
+        sb.push_str(list.names.get(i))
+        sb.push_str("  [")
+        sb.push_str(list.roles.get(i))
+        sb.push_str("]  (")
+        sb.push_i64(dur)
+        sb.push_str("m)  ")
+        sb.push_str(list.scopes.get(i))
+        sb.push_byte(10)
+        i += 1
+    }
+    let res = os.exec_capture("fzf -m --height=55% --reverse --delimiter=$'\\t' --with-nth=2.. --header='Select Azure PIM resource/role to activate (Tab: multi-select, Enter: confirm)'", sb.finish())
+    if res.len() < 2 || str.eq(res.get(0), "0") == 0 {
+        stderr_ln("azure-pim: no resources selected")
+        return picked
+    }
+    let out = res.get(1)
+    let on = str.len(out)
+    var pos: i64 = 0
+    while pos < on {
+        let eol = line_end(out, pos)
+        let line = trim_ws(str.slice(out, pos, eol))
+        pos = eol + 1
+        if str.len(line) == 0 { continue }
+        let tab = find_byte(line, 0, 9)
+        if tab > 0 {
+            let idx = parse_nonneg_i64(str.slice(line, 0, tab))
+            if idx >= 0 && idx < list.scopes.len() {
+                picked.push(idx)
+            }
+        }
+    }
+    picked
+}
+
+// ===========================================================================
+// 7. Output Generators: JSON, Help, Config Template, Completion, `--skill`
+// ===========================================================================
+
+fn build_list_json(list: EligibleList, cfg: PimConfig, cli_dur: i64) -> str {
+    var sb = StringBuilder.with_capacity(2048)
+    sb.push_str("[")
+    var i: i64 = 0
+    while i < list.scopes.len() {
+        if i > 0 { sb.push_byte(44) }
+        let dur = duration_for_role(cfg, list.roles.get(i), cli_dur)
+        sb.push_str("{\"resource\":")
+        push_json_str(sb, list.names.get(i))
+        sb.push_str(",\"role\":")
+        push_json_str(sb, list.roles.get(i))
+        sb.push_str(",\"scope_type\":")
+        push_json_str(sb, list.scope_types.get(i))
+        sb.push_str(",\"scope\":")
+        push_json_str(sb, list.scopes.get(i))
+        sb.push_str(",\"default_duration_min\":")
+        sb.push_i64(dur)
+        sb.push_str(",\"end_time\":")
+        push_json_str(sb, list.ends.get(i))
+        sb.push_byte(125)
+        i += 1
+    }
+    sb.push_str("]")
+    sb.finish()
+}
+
+fn print_eligible_table(list: EligibleList) {
+    var i: i64 = 0
+    while i < list.scopes.len() {
+        var sb = StringBuilder.with_capacity(160)
+        sb.push_str(list.names.get(i))
+        sb.push_str("\t[")
+        sb.push_str(list.roles.get(i))
+        sb.push_str("]\t")
+        sb.push_str(list.scopes.get(i))
+        if str.len(list.ends.get(i)) > 0 {
+            sb.push_str("\tuntil=")
+            sb.push_str(list.ends.get(i))
+        }
+        println(sb.finish())
+        i += 1
+    }
+}
+
+fn print_help() {
+    println("azure-pim — Native Azure Resource PIM CLI in 100% pure Ichor (0% az-pim-cli)")
+    println("")
+    println("Usage:")
+    println("  azure-pim                             Interactive fzf multi-select activation (TTY) or list (non-TTY)")
+    println("  azure-pim list [--json]               List eligible Azure PIM resource/role assignments")
+    println("  azure-pim active [--json]             List currently active PIM role activations")
+    println("  azure-pim activate <term...> [opts]   Activate matching eligible role(s)")
+    println("  azure-pim <term...> [opts]            Shorthand for `azure-pim activate <term...>`")
+    println("  azure-pim deactivate <term...>        Deactivate a currently active PIM role")
+    println("  azure-pim refresh                     Force refresh eligible assignments cache from Azure ARM")
+    println("  azure-pim config [path]               Print starter config.toml template (or resolved path)")
+    println("  azure-pim completion <zsh|bash>       Print shell tab completion script")
+    println("  azure-pim --skill                     Output Markdown skill guide for LLMs / agents")
+    println("  azure-pim --help | -h                 Show this help")
+    println("  azure-pim --version | -V              Show version")
+    println("")
+    println("Options:")
+    println("  -r, --role <name>                     Filter by role name (e.g. Owner, Contributor)")
+    println("  -d, --duration <min|2h|120m>          Override activation duration")
+    println("  -j, --reason <text>                   Override activation justification")
+    println("  --dry-run                             Print ARM request without activating")
+    println("  --refresh                             Force live Azure ARM query before listing/activating")
+    println("  --no-refresh                          Read local SQLite cache only")
+    println("  --json                                Machine-readable JSON output (with list / active)")
+    println("  --config <path>                       Config TOML path (default: ~/.config/azure-pim/config.toml)")
+    println("")
+    println("Exit codes:")
+    println("  0  Success")
+    println("  1  Auth failure, no match, or ARM API error")
+    println("  2  Ambiguous match (candidates printed to stderr)")
+}
+
+fn print_config_template() {
+    println("# ~/.config/azure-pim/config.toml — azure-pim configuration")
+    println("refresh_after = \"30m\"")
+    println("default_duration = 480        # minutes (8h)")
+    println("justification = \"Operational tasks via azure-pim\"")
+    println("# cache_dir = \"~/.cache/azure-pim\"")
+    println("")
+    println("[role_durations]")
+    println("Owner = 120                   # Owner policy typically caps activation at 2h")
+    println("Contributor = 480")
+}
+
+fn print_completion_shell(shell: str) {
+    if str.eq(shell, "zsh") == 1 {
+        println("_azure_pim() {")
+        println("  local -a subcmds opts items")
+        println("  subcmds=(")
+        println("    'list:List eligible Azure PIM assignments'")
+        println("    'active:List currently active PIM activations'")
+        println("    'activate:Activate an eligible PIM role'")
+        println("    'deactivate:Deactivate an active PIM role'")
+        println("    'refresh:Force refresh eligible assignments from Azure ARM'")
+        println("    'config:Print starter config.toml or resolved path'")
+        println("    'completion:Print shell completion script'")
+        println("  )")
+        println("  opts=(")
+        println("    '--help:Show help'")
+        println("    '-h:Show help'")
+        println("    '--version:Show version'")
+        println("    '-V:Show version'")
+        println("    '--skill:Output Markdown skill guide for LLMs'")
+        println("    '--role:Filter by role name'")
+        println("    '-r:Filter by role name'")
+        println("    '--duration:Activation duration (minutes, e.g. 120 or 2h)'")
+        println("    '-d:Activation duration'")
+        println("    '--reason:Activation justification'")
+        println("    '-j:Activation justification'")
+        println("    '--dry-run:Preview request without activating'")
+        println("    '--refresh:Force live ARM refresh'")
+        println("    '--no-refresh:Use local SQLite cache only'")
+        println("    '--json:Output JSON'")
+        println("    '--config:Config TOML path'")
+        println("  )")
+        println("  if (( CURRENT == 2 )); then")
+        println("    if [[ \"${words[CURRENT]}\" == -* ]]; then")
+        println("      _describe -t options 'options' opts")
+        println("      return")
+        println("    fi")
+        println("    items=(${(f)\"$(command azure-pim list --no-refresh 2>/dev/null | cut -f1 | sort -u)\"})")
+        println("    _describe -t commands 'commands' subcmds")
+        println("    if (( ${#items[@]} > 0 )); then")
+        println("      _describe -t resources 'eligible resources' items")
+        println("    fi")
+        println("    return")
+        println("  fi")
+        println("  case \"${words[2]}\" in")
+        println("    completion) _values 'shell' zsh bash ;;")
+        println("    config) _values 'config action' 'path[Show resolved config path]' ;;")
+        println("    list|active) _arguments '--json[Output JSON]' '--refresh[Force refresh]' '--no-refresh[Cache only]' ;;")
+        println("    *)")
+        println("      items=(${(f)\"$(command azure-pim list --no-refresh 2>/dev/null | cut -f1 | sort -u)\"})")
+        println("      if (( ${#items[@]} > 0 )); then")
+        println("        _describe -t resources 'eligible resources' items")
+        println("      fi")
+        println("      ;;")
+        println("  esac")
+        println("}")
+        println("(( $+functions[compdef] )) && compdef _azure_pim azure-pim")
+    } else if str.eq(shell, "bash") == 1 {
+        println("_azure_pim() {")
+        println("  local cur items")
+        println("  cur=\"${COMP_WORDS[COMP_CWORD]}\"")
+        println("  if [ \"$COMP_CWORD\" -eq 1 ]; then")
+        println("    if [[ \"$cur\" == -* ]]; then")
+        println("      COMPREPLY=( $(compgen -W \"--help -h --version -V --skill --role -r --duration -d --reason -j --dry-run --refresh --no-refresh --json --config\" -- \"$cur\") )")
+        println("    else")
+        println("      items=\"$(command azure-pim list --no-refresh 2>/dev/null | cut -f1 | sort -u)\"")
+        println("      COMPREPLY=( $(compgen -W \"list active activate deactivate refresh config completion $items\" -- \"$cur\") )")
+        println("    fi")
+        println("    return")
+        println("  fi")
+        println("  case \"${COMP_WORDS[1]}\" in")
+        println("    completion) COMPREPLY=( $(compgen -W \"zsh bash\" -- \"$cur\") ) ;;")
+        println("    config) COMPREPLY=( $(compgen -W \"path\" -- \"$cur\") ) ;;")
+        println("    list|active) COMPREPLY=( $(compgen -W \"--json --refresh --no-refresh\" -- \"$cur\") ) ;;")
+        println("    *)")
+        println("      items=\"$(command azure-pim list --no-refresh 2>/dev/null | cut -f1 | sort -u)\"")
+        println("      COMPREPLY=( $(compgen -W \"$items\" -- \"$cur\") )")
+        println("      ;;")
+        println("  esac")
+        println("}")
+        println("complete -F _azure_pim azure-pim")
+    } else {
+        println("# Unsupported shell. Use: azure-pim completion zsh  or  azure-pim completion bash")
+    }
+}
+
+fn print_skill_md() {
+    println("---")
+    println("name: azure-pim")
+    println("description: List, activate, and deactivate Azure Resource PIM (RBAC) roles directly against the Azure ARM API using `azure-pim` (reuses `az login`, zero `az-pim-cli` dependency).")
+    println("---")
+    println("")
+    println("# `azure-pim` — Azure Resource PIM CLI (LLM Guide)")
+    println("")
+    println("Use `azure-pim` to inspect eligible or active Azure Privileged Identity Management (PIM) RBAC roles and activate/deactivate them non-interactively.")
+    println("")
+    println("## Core Commands")
+    println("")
+    println("| Command | Purpose |")
+    println("|---|---|")
+    println("| `azure-pim list` | List eligible assignments (`resource<TAB>[Role]<TAB>scope`). |")
+    println("| `azure-pim list --json` | Machine-readable JSON array of eligible assignments. |")
+    println("| `azure-pim active --json` | List currently active PIM activations and expiration timestamps. |")
+    println("| `azure-pim activate <term...> [-r Role] [-d 120] [-j \"reason\"]` | Activate the unique matching eligible assignment. |")
+    println("| `azure-pim deactivate <term...> [-r Role]` | Deactivate a currently active PIM assignment. |")
+    println("| `azure-pim refresh` | Force a live refresh from Azure ARM into the local SQLite cache. |")
+    println("")
+    println("## Matching & Exit Codes")
+    println("")
+    println("- Exact resource name match takes precedence; otherwise all terms must match (case-insensitive) across resource name, role, and scope.")
+    println("- Pass `-r Owner` or `-r Contributor` to disambiguate when multiple roles exist on the same resource.")
+    println("- `Owner` defaults to 120 minutes (`2h`) and other roles default to 480 minutes (`8h`), configurable in `~/.config/azure-pim/config.toml`.")
+    println("- **Exit `0`**: Listed, activated, or deactivated successfully.")
+    println("- **Exit `1`**: Not logged in (`az login`), no matching assignment, or Azure ARM API error.")
+    println("- **Exit `2`**: Ambiguous match — all matching candidates are printed to `stderr`. Add `-r <Role>` or another term.")
+    println("")
+    println("## Recommended Agent Workflow")
+    println("")
+    println("1. Discover eligible roles first:")
+    println("   ```sh")
+    println("   azure-pim list --json")
+    println("   ```")
+    println("2. Activate the target role (add `--dry-run` to preview first if unsure):")
+    println("   ```sh")
+    println("   azure-pim activate prod-sub -r Contributor -j \"Investigating AKS incident\"")
+    println("   ```")
+    println("3. Verify active roles:")
+    println("   ```sh")
+    println("   azure-pim active --json")
+    println("   ```")
+}
+
+// ===========================================================================
+// 8. Main Entrypoint
+// ===========================================================================
+
+fn resolve_config_path(explicit: str, home: str) -> str with fs.Read {
+    if str.len(explicit) > 0 { return expand_tilde(explicit, home) }
+    let env_cfg = os.getenv("AZURE_PIM_CONFIG")
+    if str.len(env_cfg) > 0 { return expand_tilde(env_cfg, home) }
+    str.concat(home, "/.config/azure-pim/config.toml")
+}
+
+fn ensure_eligible_loaded(
+    db: SqliteDb,
+    cfg: PimConfig,
+    endpoint: str,
+    force_refresh: i64,
+    no_refresh: i64,
+    verbose: i64
+) -> EligibleList with fs.Read, fs.Write, sys.Exec, net.Connect {
+    let now_sec = os.epoch_ms() / 1000
+    let last_ts = get_cache_updated_at(db)
+    let is_stale = if force_refresh == 1 || last_ts <= 0 || (now_sec - last_ts) >= cfg.refresh_ttl_sec { 1 } else { 0 }
+    if no_refresh == 0 && is_stale == 1 {
+        let token = get_access_token()
+        if str.len(token) == 0 {
+            return new_eligible_list()
+        }
+        if verbose == 1 {
+            stderr_ln("azure-pim: refreshing eligible assignments from Azure ARM...")
+        }
+        let fresh = fetch_eligible_from_arm(endpoint, token)
+        if fresh.scopes.len() > 0 || last_ts <= 0 {
+            replace_cached_eligible(db, fresh, now_sec)
+        }
+        return load_cached_eligible(db)
+    }
+    load_cached_eligible(db)
+}
+
+pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
+    let argc = sys.argc()
+    var cfg_flag = ""
+    var role_filter = ""
+    var cli_dur: i64 = 0
+    var cli_reason = ""
+    var dry_run: i64 = 0
+    var force_refresh: i64 = 0
+    var no_refresh: i64 = 0
+    var json_out: i64 = 0
+    var pos_args = StrVec.with_capacity(8)
+
+    var ai: i64 = 1
+    while ai < argc {
+        let a = sys.arg(ai)
+        if str.eq(a, "--help") == 1 || str.eq(a, "-h") == 1 {
+            print_help()
+            return 0
+        } else if str.eq(a, "--version") == 1 || str.eq(a, "-V") == 1 {
+            println("azure-pim 0.1.0")
+            return 0
+        } else if str.eq(a, "--skill") == 1 {
+            print_skill_md()
+            return 0
+        } else if str.eq(a, "--dry-run") == 1 {
+            dry_run = 1
+            ai += 1
+        } else if str.eq(a, "--refresh") == 1 {
+            force_refresh = 1
+            ai += 1
+        } else if str.eq(a, "--no-refresh") == 1 || str.eq(a, "--cached") == 1 {
+            no_refresh = 1
+            ai += 1
+        } else if str.eq(a, "--json") == 1 {
+            json_out = 1
+            ai += 1
+        } else if (str.eq(a, "-r") == 1 || str.eq(a, "--role") == 1) && ai + 1 < argc {
+            role_filter = sys.arg(ai + 1)
+            ai += 2
+        } else if (str.eq(a, "-d") == 1 || str.eq(a, "--duration") == 1) && ai + 1 < argc {
+            let m = parse_duration_min(sys.arg(ai + 1))
+            if m <= 0 {
+                stderr_ln(str.concat("azure-pim: invalid duration: ", sys.arg(ai + 1)))
+                return 1
+            }
+            cli_dur = m
+            ai += 2
+        } else if (str.eq(a, "-j") == 1 || str.eq(a, "--reason") == 1 || str.eq(a, "--justification") == 1) && ai + 1 < argc {
+            cli_reason = sys.arg(ai + 1)
+            ai += 2
+        } else if str.eq(a, "--config") == 1 && ai + 1 < argc {
+            cfg_flag = sys.arg(ai + 1)
+            ai += 2
+        } else {
+            pos_args.push(a)
+            ai += 1
+        }
+    }
+
+    let home = os.getenv("HOME")
+
+    // Commands that don't require Azure auth or cache
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "completion") == 1 {
+        let sh = if pos_args.len() >= 2 { pos_args.get(1) } else { "zsh" }
+        print_completion_shell(sh)
+        return 0
+    }
+
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "config") == 1 {
+        if pos_args.len() >= 2 && str.eq(pos_args.get(1), "path") == 1 {
+            println(resolve_config_path(cfg_flag, home))
+        } else {
+            print_config_template()
+        }
+        return 0
+    }
+
+    let cfg_path = resolve_config_path(cfg_flag, home)
+    var cfg = default_config()
+    if os.stat_kind(cfg_path) == 1 {
+        cfg = parse_toml_config(fs.read_text(cfg_path), home)
+    }
+
+    let endpoint = get_arm_endpoint()
+
+    // `azure-pim active` / `azure-pim status` (always live from ARM)
+    if pos_args.len() >= 1 && (str.eq(pos_args.get(0), "active") == 1 || str.eq(pos_args.get(0), "status") == 1) {
+        let token = get_access_token()
+        if str.len(token) == 0 { return 1 }
+        let active = fetch_active_from_arm(endpoint, token)
+        if json_out == 1 {
+            println(build_list_json(active, cfg, cli_dur))
+        } else if active.scopes.len() == 0 {
+            println("(no active PIM activations)")
+        } else {
+            print_eligible_table(active)
+        }
+        return 0
+    }
+
+    // `azure-pim deactivate <term...>`
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "deactivate") == 1 {
+        var terms = StrVec.with_capacity(8)
+        var ti: i64 = 1
+        while ti < pos_args.len() { terms.push(pos_args.get(ti)); ti += 1 }
+        if terms.len() == 0 {
+            stderr_ln("azure-pim: usage: azure-pim deactivate <term...> [-r Role]")
+            return 1
+        }
+        let token = get_access_token()
+        if str.len(token) == 0 { return 1 }
+        let active = fetch_active_from_arm(endpoint, token)
+        let matches = match_eligible(active, terms, role_filter)
+        if matches.len() == 0 {
+            stderr_ln("azure-pim: no active PIM role matches")
+            return 1
+        }
+        if matches.len() > 1 {
+            stderr_ln(str.concat("azure-pim: ambiguous, ", str.concat(str.from_i64(matches.len()), " active roles match:")))
+            var mi: i64 = 0
+            while mi < matches.len() {
+                let idx = matches[mi]
+                stderr_ln(str.concat("  ", str.concat(active.names.get(idx), str.concat(" [", str.concat(active.roles.get(idx), "]")))))
+                mi += 1
+            }
+            return 2
+        }
+        let idx = matches[0]
+        let pid = resolve_principal_id(token, active.principals.get(idx))
+        if str.len(pid) == 0 {
+            stderr_ln("azure-pim: could not determine principalId")
+            return 1
+        }
+        let rc = submit_pim_request(endpoint, token, active.scopes.get(idx), pid, active.role_ids.get(idx), "SelfDeactivate", "", 0, dry_run)
+        if rc == 0 && dry_run == 0 {
+            println(str.concat("Deactivated: ", str.concat(active.names.get(idx), str.concat(" (", str.concat(active.roles.get(idx), ")")))))
+        }
+        return rc
+    }
+
+    // Open SQLite cache for eligible assignments
+    let env_cache = os.getenv("AZURE_PIM_CACHE_DIR")
+    let cache_dir = if str.len(env_cache) > 0 {
+        expand_tilde(env_cache, home)
+    } else if str.len(cfg.cache_dir) > 0 {
+        cfg.cache_dir
+    } else {
+        str.concat(home, "/.cache/azure-pim")
+    }
+    ensure_dir_chain(cache_dir)
+    let db_path = str.concat(cache_dir, "/cache.db")
+    let db = sqlite.connect(db_path)
+    if db.is_open() == 0 {
+        stderr_ln(str.concat("azure-pim: failed to open cache db: ", db_path))
+        return 1
+    }
+    if init_cache_db(db) != 0 {
+        stderr_ln(str.concat("azure-pim: cache db error: ", db.errmsg()))
+        let _ = db.close()
+        return 1
+    }
+
+    // `azure-pim refresh`
+    if pos_args.len() >= 1 && str.eq(pos_args.get(0), "refresh") == 1 {
+        let list = ensure_eligible_loaded(db, cfg, endpoint, 1, 0, 1)
+        stderr_ln(str.concat("azure-pim: cached ", str.concat(str.from_i64(list.scopes.len()), " eligible assignments")))
+        let _ = db.close()
+        return 0
+    }
+
+    let list = ensure_eligible_loaded(db, cfg, endpoint, force_refresh, no_refresh, 0)
+
+    // `azure-pim list` / `ls`
+    let is_list_cmd = if pos_args.len() >= 1 && (str.eq(pos_args.get(0), "list") == 1 || str.eq(pos_args.get(0), "ls") == 1) { 1 } else { 0 }
+    if is_list_cmd == 1 {
+        if json_out == 1 {
+            println(build_list_json(list, cfg, cli_dur))
+        } else {
+            print_eligible_table(list)
+        }
+        let _ = db.close()
+        return 0
+    }
+
+    if list.scopes.len() == 0 {
+        stderr_ln("azure-pim: no eligible PIM resources found (check 'az login' or run 'azure-pim refresh')")
+        let _ = db.close()
+        return 1
+    }
+
+    // No positional args: interactive fzf multi-select in TTY, or list in non-TTY
+    var targets: Vec[i64] = Vec.with_capacity(8)
+    if pos_args.len() == 0 {
+        if os.isatty(0) == 1 {
+            targets = interactive_multi_select(list, cfg, cli_dur)
+            if targets.len() == 0 {
+                let _ = db.close()
+                return 1
+            }
+        } else {
+            if json_out == 1 {
+                println(build_list_json(list, cfg, cli_dur))
+            } else {
+                print_eligible_table(list)
+            }
+            let _ = db.close()
+            return 0
+        }
+    } else {
+        // Explicit `activate <term...>` or shorthand `<term...>`
+        var terms = StrVec.with_capacity(8)
+        var start_idx: i64 = if str.eq(pos_args.get(0), "activate") == 1 { 1 } else { 0 }
+        var ti = start_idx
+        while ti < pos_args.len() { terms.push(pos_args.get(ti)); ti += 1 }
+        if terms.len() == 0 {
+            if os.isatty(0) == 1 {
+                targets = interactive_multi_select(list, cfg, cli_dur)
+                if targets.len() == 0 { let _ = db.close(); return 1 }
+            } else {
+                stderr_ln("azure-pim: usage: azure-pim activate <term...> [-r Role]")
+                let _ = db.close()
+                return 1
+            }
+        } else {
+            let matches = match_eligible(list, terms, role_filter)
+            if matches.len() == 0 {
+                stderr_ln("azure-pim: no eligible resource matches")
+                stderr_ln("azure-pim: available eligible assignments:")
+                var mi: i64 = 0
+                while mi < list.scopes.len() {
+                    stderr_ln(str.concat("  ", str.concat(list.names.get(mi), str.concat(" [", str.concat(list.roles.get(mi), "]")))))
+                    mi += 1
+                }
+                let _ = db.close()
+                return 1
+            }
+            if matches.len() > 1 {
+                stderr_ln(str.concat("azure-pim: ambiguous, ", str.concat(str.from_i64(matches.len()), " assignments match (use -r <Role> or another term):")))
+                var mi: i64 = 0
+                while mi < matches.len() {
+                    let idx = matches[mi]
+                    stderr_ln(str.concat("  ", str.concat(list.names.get(idx), str.concat(" [", str.concat(list.roles.get(idx), str.concat("]  ", list.scopes.get(idx)))))))
+                    mi += 1
+                }
+                let _ = db.close()
+                return 2
+            }
+            targets.push(matches[0])
+        }
+    }
+
+    let token = if dry_run == 1 {
+        let env_t = trim_ws(os.getenv("AZURE_PIM_TOKEN"))
+        if str.len(env_t) > 0 { env_t } else { "dry-run-token" }
+    } else {
+        get_access_token()
+    }
+    if str.len(token) == 0 {
+        let _ = db.close()
+        return 1
+    }
+
+    let reason = if str.len(cli_reason) > 0 { cli_reason } else { cfg.justification }
+    var failed: i64 = 0
+    var k: i64 = 0
+    while k < targets.len() {
+        let idx = targets[k]
+        let rname = list.names.get(idx)
+        let role = list.roles.get(idx)
+        let scope = list.scopes.get(idx)
+        let role_id = list.role_ids.get(idx)
+        let dur = duration_for_role(cfg, role, cli_dur)
+        let pid = if dry_run == 1 && str.len(list.principals.get(idx)) == 0 {
+            "00000000-0000-0000-0000-000000000000"
+        } else {
+            resolve_principal_id(token, list.principals.get(idx))
+        }
+        if str.len(pid) == 0 {
+            stderr_ln(str.concat("azure-pim: could not determine principalId for ", rname))
+            failed += 1
+        } else {
+            let rc = submit_pim_request(endpoint, token, scope, pid, role_id, "SelfActivate", reason, dur, dry_run)
+            if rc == 0 {
+                if dry_run == 0 {
+                    println(str.concat("Activated: ", str.concat(rname, str.concat(" (", str.concat(role, str.concat(", ", str.concat(str.from_i64(dur), "m)")))))))
+                }
+            } else {
+                failed += 1
+            }
+        }
+        k += 1
+    }
+
+    let _ = db.close()
+    if failed > 0 { return 1 }
+    0
+}
+
+// ===========================================================================
+// 9. Built-in Unit Tests (`./bin/ichor test azure_pim.ichor`)
+// ===========================================================================
+
+test "toml_config_and_role_durations" {
+    let sample = "refresh_after = \"15m\"\ndefault_duration = \"6h\"\njustification = \"Deploy release\"\ncache_dir = \"~/.cache/pim-test\"\n\n[role_durations]\nOwner = \"2h\"\nContributor = 480\n"
+    let cfg = parse_toml_config(sample, "/Users/test")
+    assert cfg.refresh_ttl_sec == 900
+    assert cfg.default_duration_min == 360
+    assert str.eq(cfg.justification, "Deploy release") == 1
+    assert str.eq(cfg.cache_dir, "/Users/test/.cache/pim-test") == 1
+    assert duration_for_role(cfg, "Owner", 0) == 120
+    assert duration_for_role(cfg, "owner", 0) == 120
+    assert duration_for_role(cfg, "Contributor", 0) == 480
+    assert duration_for_role(cfg, "Reader", 0) == 360
+    assert duration_for_role(cfg, "Owner", 60) == 60
+}
+
+test "arm_json_parser_and_uuid_and_jwt" {
+    let uuid = generate_uuid_v4()
+    assert str.len(uuid) == 36
+    assert (str.byte_at(uuid, 8) & 255) == 45
+    assert (str.byte_at(uuid, 14) & 255) == 52 // '4'
+
+    // JWT with payload {"oid":"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"}
+    // base64url("{\"oid\":\"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee\"}") = eyJvaWQiOiJhYWFhYWFhYS1iYmJiLWNjY2MtZGRkZC1lZWVlZWVlZWVlZWUifQ
+    let fake_jwt = "eyJhbGciOiJSUzI1NiJ9.eyJvaWQiOiJhYWFhYWFhYS1iYmJiLWNjY2MtZGRkZC1lZWVlZWVlZWVlZWUifQ.sig"
+    assert str.eq(extract_oid_from_jwt(fake_jwt), "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee") == 1
+
+    let arm_resp = "{\"value\":[{\"properties\":{\"scope\":\"/subscriptions/sub-1\",\"roleDefinitionId\":\"/subscriptions/sub-1/providers/Microsoft.Authorization/roleDefinitions/role-owner\",\"principalId\":\"pid-1\",\"endDateTime\":\"2027-01-01T00:00:00Z\",\"expandedProperties\":{\"scope\":{\"displayName\":\"gitlab-sub\",\"type\":\"subscription\"},\"roleDefinition\":{\"displayName\":\"Owner\"}}}},{\"properties\":{\"scope\":\"/subscriptions/sub-1/resourceGroups/rg-prod\",\"roleDefinitionId\":\"/subscriptions/sub-1/providers/Microsoft.Authorization/roleDefinitions/role-contrib\",\"principalId\":\"pid-1\",\"expandedProperties\":{\"scope\":{\"displayName\":\"rg-prod\",\"type\":\"resourcegroup\"},\"roleDefinition\":{\"displayName\":\"Contributor\"}}}}],\"nextLink\":\"\"}"
+    let out = new_eligible_list()
+    let next = parse_arm_schedule_page(arm_resp, out, 0)
+    assert str.len(next) == 0
+    assert out.scopes.len() == 2
+    assert str.eq(out.names.get(0), "gitlab-sub") == 1
+    assert str.eq(out.roles.get(0), "Owner") == 1
+    assert str.eq(out.names.get(1), "rg-prod") == 1
+    assert str.eq(out.roles.get(1), "Contributor") == 1
+
+    let err_json = "{\"error\":{\"code\":\"RoleAssignmentExists\",\"message\":\"The role assignment already exists.\"}}"
+    assert str.contains(parse_arm_error(err_json, 409), "RoleAssignmentExists") == 1
+}
+
+test "matching_and_sqlite_cache" {
+    let db = sqlite.connect(":memory:")
+    assert db.is_open() == 1
+    assert init_cache_db(db) == 0
+
+    let src = new_eligible_list()
+    src.keys.push("gitlab [Owner]"); src.names.push("gitlab"); src.roles.push("Owner"); src.scope_types.push("subscription"); src.scopes.push("/subscriptions/s1"); src.role_ids.push("/r/owner"); src.principals.push("p1"); src.ends.push("")
+    src.keys.push("gitlab [Contributor]"); src.names.push("gitlab"); src.roles.push("Contributor"); src.scope_types.push("subscription"); src.scopes.push("/subscriptions/s1"); src.role_ids.push("/r/contrib"); src.principals.push("p1"); src.ends.push("")
+    src.keys.push("swarm [Contributor]"); src.names.push("swarm"); src.roles.push("Contributor"); src.scope_types.push("subscription"); src.scopes.push("/subscriptions/s2"); src.role_ids.push("/r/contrib"); src.principals.push("p1"); src.ends.push("")
+
+    replace_cached_eligible(db, src, 5000)
+    assert get_cache_updated_at(db) == 5000
+
+    let loaded = load_cached_eligible(db)
+    assert loaded.scopes.len() == 3
+
+    var t1 = StrVec.with_capacity(2)
+    t1.push("gitlab")
+    // Without role filter -> 2 matches (Owner & Contributor)
+    assert match_eligible(loaded, t1, "").len() == 2
+    // With role filter -> 1 unique match
+    let m_owner = match_eligible(loaded, t1, "Owner")
+    assert m_owner.len() == 1 && str.eq(loaded.roles.get(m_owner[0]), "Owner") == 1
+
+    assert db.close() == 0
+}
