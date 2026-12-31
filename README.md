@@ -28,7 +28,7 @@ Download a prebuilt binary from [GitHub Releases](https://github.com/ylchen07/az
 
 ```sh
 # Example for macOS Apple Silicon:
-curl -fsSL https://github.com/ylchen07/azure-pim/releases/latest/download/azure-pim-0.1.0-darwin-arm64 -o ~/.local/bin/azure-pim
+curl -fsSL https://github.com/ylchen07/azure-pim/releases/latest/download/azure-pim-0.1.1-darwin-arm64 -o ~/.local/bin/azure-pim
 chmod +x ~/.local/bin/azure-pim
 ```
 

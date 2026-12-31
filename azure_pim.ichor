@@ -1081,7 +1081,7 @@ fn print_completion_shell(shell: str) {
         println("      ;;")
         println("  esac")
         println("}")
-        println("(( $+functions[compdef] )) && compdef _azure_pim azure-pim")
+        println("if (( $+functions[compdef] )); then compdef _azure_pim azure-pim; fi")
     } else if str.eq(shell, "bash") == 1 {
         println("_azure_pim() {")
         println("  local cur items")
@@ -1215,7 +1215,7 @@ pub fn main() -> i64 with fs.Read, fs.Write, sys.Args, sys.Exec, net.Connect {
             print_help()
             return 0
         } else if str.eq(a, "--version") == 1 || str.eq(a, "-V") == 1 {
-            println("azure-pim 0.1.0")
+            println("azure-pim 0.1.1")
             return 0
         } else if str.eq(a, "--skill") == 1 {
             print_skill_md()
