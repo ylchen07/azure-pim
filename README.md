@@ -1,6 +1,6 @@
 # `azure-pim` — Native Azure Resource PIM CLI
 
-A fast, standalone Azure Resource PIM (RBAC) CLI written in 100% pure [Ichor](https://ichorlang.org/) (`v0.24.0`).
+A fast, standalone Azure Resource PIM (RBAC) CLI written in 100% pure [Ichor](https://ichorlang.org/) (`v0.31.0`).
 
 Replaces `az-pim-cli` + `azure-pim.zsh` by calling the **Azure ARM PIM REST API** directly over TLS (`std.http` + `std.tls`), reusing your existing `az login` session. Zero `az-pim-cli`, zero `jq`, zero `curl`.
 
